@@ -30,3 +30,12 @@ def test_known_org_scoped_keys_extract_org_id():
 
 def test_unknown_numeric_prefix_is_not_treated_as_org_scoped():
     assert _extract_org_id_from_key("unknown/42/file.wav") is None
+
+
+def test_traversal_keys_are_never_authorized_as_org_or_legacy_keys():
+    assert _extract_org_id_from_key("knowledge_base/10/../../../../etc/passwd") is None
+    assert _extract_org_id_from_key("campaigns/14/../../templates/x") is None
+    assert _extract_org_id_from_key("recordings/10/rec/../../other/a.wav") is None
+    assert _extract_org_id_from_key("knowledge_base/10/%2e%2e/1/secret.pdf") is None
+    assert _extract_legacy_workflow_run_id("recordings/10/../../1.wav") is None
+    assert _extract_legacy_workflow_run_id("transcripts/10/../1.txt") is None

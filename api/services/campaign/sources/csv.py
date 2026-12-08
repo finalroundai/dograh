@@ -13,6 +13,7 @@ from api.services.campaign.source_sync import (
     ValidationResult,
 )
 from api.services.storage import storage_fs
+from api.utils.storage_key import assert_org_scoped_storage_key
 
 
 class CSVSyncService(CampaignSourceSyncService):
@@ -79,6 +80,19 @@ class CSVSyncService(CampaignSourceSyncService):
         require_e164: bool = True,
     ) -> ValidationResult:
         """Validate a CSV source file for campaign creation."""
+        if organization_id is not None:
+            try:
+                source_id = assert_org_scoped_storage_key(
+                    source_id,
+                    allowed_prefixes=("campaigns",),
+                    organization_id=organization_id,
+                )
+            except (ValueError, PermissionError) as e:
+                return ValidationResult(
+                    is_valid=False,
+                    error=ValidationError(message=str(e)),
+                )
+
         try:
             csv_data = await self._fetch_csv_data(source_id)
         except ValueError as e:
@@ -109,7 +123,11 @@ class CSVSyncService(CampaignSourceSyncService):
         if not campaign:
             raise ValueError(f"Campaign {campaign_id} not found")
 
-        file_key = campaign.source_id
+        file_key = assert_org_scoped_storage_key(
+            campaign.source_id,
+            allowed_prefixes=("campaigns",),
+            organization_id=campaign.organization_id,
+        )
         csv_data = await self._fetch_csv_data(file_key)
 
         if not csv_data or len(csv_data) < 2:

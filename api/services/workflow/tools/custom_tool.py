@@ -24,7 +24,11 @@ from api.utils.template_renderer import (
     render_template,
     render_url_template,
 )
-from api.utils.url_security import validate_user_configured_service_url
+from api.utils.url_security import (
+    create_ssrf_protected_transport,
+    is_ssrf_protection_enabled,
+    validate_user_configured_service_url,
+)
 
 # Map tool parameter types to JSON schema types
 TYPE_MAP = {
@@ -458,7 +462,11 @@ async def execute_http_tool(
         )
 
     try:
-        validate_user_configured_service_url(url, field_name="config.url")
+        validate_user_configured_service_url(
+            url,
+            field_name="config.url",
+            allowed_schemes=("http", "https"),
+        )
     except ValueError as e:
         logger.error(f"Custom tool '{tool.name}' URL validation failed: {e}")
         return build_result(
@@ -494,7 +502,13 @@ async def execute_http_tool(
             f"Resolved preset parameters for '{tool.name}': {list(preset_arguments.keys())}"
         )
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        client_kwargs: dict[str, Any] = {
+            "timeout": timeout_seconds,
+            "follow_redirects": False,
+        }
+        if is_ssrf_protection_enabled():
+            client_kwargs["transport"] = create_ssrf_protected_transport()
+        async with httpx.AsyncClient(**client_kwargs) as client:
             response = await client.request(
                 method=method,
                 url=url,

@@ -2,7 +2,7 @@ name: API tests
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, provider-managed-utilities]
     paths:
       - "api/**"
       - "pipecat" # Gitlink-only upgrades must run the worker contract checks.

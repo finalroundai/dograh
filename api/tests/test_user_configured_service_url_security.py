@@ -301,3 +301,143 @@ def test_embedding_service_blocks_private_base_url_in_saas(monkeypatch):
             api_key="test-key",
             base_url="http://10.0.0.10/v1",
         )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8000/",
+        "http://localhost.:8000/",
+        "http://sub.localhost/",
+        "http://127.0.0.1:8000/",
+        "http://10.42.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/",
+        "http://[::1]:8000/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:10.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://service.default.svc.cluster.local:8080/",
+        "http://internal-service/",
+    ],
+)
+def test_oss_blocks_private_and_internal_urls_when_ssrf_flag_enabled(url, monkeypatch):
+    monkeypatch.setattr("api.utils.url_security.DEPLOYMENT_MODE", "oss")
+    monkeypatch.setattr("api.utils.url_security.BLOCK_PRIVATE_OUTBOUND_URLS", True)
+
+    with pytest.raises(ValueError):
+        validate_user_configured_service_url(url, field_name="config.url")
+
+
+@pytest.mark.asyncio
+async def test_ssrf_network_backend_pins_resolved_public_ip_and_blocks_rebinding(
+    monkeypatch,
+):
+    import httpcore
+
+    from api.utils.url_security import SSRFProtectedNetworkBackend
+
+    backend = SSRFProtectedNetworkBackend()
+    connected_hosts: list[str] = []
+
+    async def fake_super_connect(
+        self, host, port, timeout=None, local_address=None, socket_options=None
+    ):
+        connected_hosts.append(host)
+        return SimpleNamespace(host=host, port=port)
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_super_connect)
+
+    # First call resolves to public IP -> dials pinned IP literal, not hostname
+    async def fake_public_resolve(hostname, port):
+        import ipaddress
+
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    monkeypatch.setattr(
+        "api.utils.url_security._aresolve_hostname_ips", fake_public_resolve
+    )
+    await backend.connect_tcp("api.example.com", 443)
+    assert connected_hosts == ["93.184.216.34"]
+
+    # Rebound DNS returning a private IP at connect time is blocked
+    async def fake_rebind_resolve(hostname, port):
+        import ipaddress
+
+        return [ipaddress.ip_address("10.42.0.1")]
+
+    monkeypatch.setattr(
+        "api.utils.url_security._aresolve_hostname_ips", fake_rebind_resolve
+    )
+    with pytest.raises(httpcore.ConnectError, match="public IP"):
+        await backend.connect_tcp("rebind.example.com", 443)
+    assert connected_hosts == ["93.184.216.34"]
+
+
+@pytest.mark.asyncio
+async def test_custom_http_tool_uses_ssrf_transport_and_blocks_internal_in_oss_when_enabled(
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from api.services.workflow.tools.custom_tool import execute_http_tool
+    from api.utils.url_security import SSRFProtectedAsyncTransport
+
+    monkeypatch.setattr("api.utils.url_security.DEPLOYMENT_MODE", "oss")
+    monkeypatch.setattr("api.utils.url_security.BLOCK_PRIVATE_OUTBOUND_URLS", True)
+
+    blocked_tool = SimpleNamespace(
+        tool_uuid="t-blocked",
+        name="Internal Probe",
+        definition={
+            "config": {
+                "method": "GET",
+                "url": "http://service.default.svc.cluster.local:8080/secret",
+            }
+        },
+    )
+    res_blocked = await execute_http_tool(blocked_tool, {})
+    assert res_blocked["status"] == "error"
+    assert "internal hostname" in res_blocked["error"]
+
+    monkeypatch.setattr(
+        "api.utils.url_security.socket.getaddrinfo",
+        lambda *_a, **_kw: [(None, None, None, None, ("93.184.216.34", 443))],
+    )
+    ok_tool = SimpleNamespace(
+        tool_uuid="t-ok",
+        name="Public API",
+        definition={
+            "config": {
+                "method": "GET",
+                "url": "https://api.example.com/v1/items",
+            }
+        },
+    )
+    captured_kwargs = {}
+
+    class DummyClient:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        request = AsyncMock(
+            return_value=MagicMock(
+                status_code=200, json=lambda: {"ok": True}, text="{}"
+            )
+        )
+
+    with patch(
+        "api.services.workflow.tools.custom_tool.httpx.AsyncClient",
+        side_effect=DummyClient,
+    ):
+        res_ok = await execute_http_tool(ok_tool, {})
+
+    assert res_ok["status"] == "success"
+    assert captured_kwargs["follow_redirects"] is False
+    assert isinstance(captured_kwargs["transport"], SSRFProtectedAsyncTransport)

@@ -27,6 +27,11 @@ from api.services.provider_utility_inference import (
     transcribe_audio as configured_transcribe_audio,
 )
 from api.services.storage import storage_fs
+from api.utils.storage_key import (
+    assert_org_scoped_storage_key,
+    validate_storage_key,
+    validate_upload_filename,
+)
 
 router = APIRouter(prefix="/workflow-recordings", tags=["workflow-recordings"])
 
@@ -75,14 +80,19 @@ async def get_upload_urls(
     try:
         items = []
         for fd in request.files:
+            try:
+                safe_filename = validate_upload_filename(fd.filename)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
             recording_id = await _generate_unique_recording_id(
                 user.selected_organization_id
             )
 
-            storage_key = (
+            storage_key = validate_storage_key(
                 f"recordings/{user.selected_organization_id}"
                 f"/{recording_id}"
-                f"/{fd.filename}"
+                f"/{safe_filename}"
             )
 
             upload_url = await storage_fs.aget_presigned_put_url(
@@ -138,11 +148,23 @@ async def create_recordings(
         results = []
 
         for rec_req in request.recordings:
+            try:
+                validated_storage_key = assert_org_scoped_storage_key(
+                    rec_req.storage_key,
+                    allowed_prefixes=("recordings",),
+                    organization_id=user.selected_organization_id,
+                    is_superuser=bool(getattr(user, "is_superuser", False)),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
             recording = await db_client.create_recording(
                 recording_id=rec_req.recording_id,
                 organization_id=user.selected_organization_id,
                 transcript=rec_req.transcript,
-                storage_key=rec_req.storage_key,
+                storage_key=validated_storage_key,
                 storage_backend=backend.value,
                 created_by=user.id,
                 tts_provider=rec_req.tts_provider,

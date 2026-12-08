@@ -100,6 +100,7 @@ async def health() -> HealthResponse:
         AUTH_PROVIDER,
         BACKEND_API_ENDPOINT,
         DEPLOYMENT_MODE,
+        DISABLE_PUBLIC_SIGNUP,
         ENABLE_COTURN,
         ENABLE_SIGNUP,
         FORCE_TURN_RELAY,
@@ -130,7 +131,7 @@ async def health() -> HealthResponse:
         auth_provider=AUTH_PROVIDER,
         turn_enabled=ENABLE_COTURN,
         force_turn_relay=FORCE_TURN_RELAY,
-        signup_enabled=ENABLE_SIGNUP,
+        signup_enabled=ENABLE_SIGNUP and not DISABLE_PUBLIC_SIGNUP,
         stack_project_id=STACK_AUTH_PROJECT_ID if is_stack else None,
         stack_publishable_client_key=(
             STACK_PUBLISHABLE_CLIENT_KEY if is_stack else None

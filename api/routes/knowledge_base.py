@@ -32,6 +32,11 @@ from api.services.knowledge_base_content import (
 )
 from api.services.posthog_tenant import capture_tenant_event
 from api.services.storage import storage_fs
+from api.utils.storage_key import (
+    assert_org_scoped_storage_key,
+    validate_storage_key,
+    validate_upload_filename,
+)
 
 router = APIRouter(prefix="/knowledge-base", tags=["knowledge-base"])
 
@@ -95,11 +100,18 @@ async def get_upload_url(
     """
 
     try:
+        filename = validate_upload_filename(request.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
         # Generate unique document UUID for S3 organization
         document_uuid = str(uuid.uuid4())
 
         # Generate S3 key: knowledge_base/{org_id}/{document_uuid}/{filename}
-        s3_key = f"knowledge_base/{user.selected_organization_id}/{document_uuid}/{request.filename}"
+        s3_key = validate_storage_key(
+            f"knowledge_base/{user.selected_organization_id}/{document_uuid}/{filename}"
+        )
 
         # Generate presigned PUT URL (valid for 30 minutes)
         upload_url = await storage_fs.aget_presigned_put_url(
@@ -158,8 +170,20 @@ async def process_document(
     """
 
     try:
-        # Extract filename from s3_key
-        filename = request.s3_key.split("/")[-1]
+        s3_key = assert_org_scoped_storage_key(
+            request.s3_key,
+            allowed_prefixes=("knowledge_base",),
+            organization_id=user.selected_organization_id,
+            is_superuser=bool(getattr(user, "is_superuser", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    try:
+        # Extract filename from validated s3_key
+        filename = s3_key.split("/")[-1]
 
         # Create document record with the specific UUID from upload
         document = await db_client.create_document(
@@ -169,7 +193,7 @@ async def process_document(
             file_size_bytes=0,  # Will be updated by background task
             file_hash="",  # Will be computed by background task
             mime_type="application/octet-stream",  # Will be detected by background task
-            custom_metadata={"s3_key": request.s3_key},
+            custom_metadata={"s3_key": s3_key},
             document_uuid=request.document_uuid,  # Use UUID from upload
             retrieval_mode=request.retrieval_mode,
         )
@@ -177,7 +201,7 @@ async def process_document(
         # Enqueue background task for processing
         await enqueue_document_processing(
             document_id=document.id,
-            s3_key=request.s3_key,
+            s3_key=s3_key,
             organization_id=user.selected_organization_id,
             created_by_provider_id=str(user.provider_id),
             retrieval_mode=request.retrieval_mode,
@@ -211,7 +235,7 @@ async def process_document(
             processing_error=None,
             total_chunks=0,
             retrieval_mode=request.retrieval_mode,
-            custom_metadata={"s3_key": request.s3_key},
+            custom_metadata={"s3_key": s3_key},
             docling_metadata={},
             source_url=None,
             created_at=document.created_at,
