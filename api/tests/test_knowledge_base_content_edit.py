@@ -131,7 +131,8 @@ async def test_save_overwrites_file_and_queues_reprocessing(
     enqueue.assert_awaited_once()
     args = enqueue.await_args.args
     assert args[1:4] == (document.id, s3_key, user.selected_organization_id)
-    assert args[-1] == "chunked"
+    assert args[6] == "chunked"
+    assert args[7] is None
 
 
 async def test_save_with_stale_hash_is_rejected_without_touching_file(
