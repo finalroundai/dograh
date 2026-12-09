@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 
-from api.constants import ENABLE_SIGNUP
+from api.constants import DISABLE_PUBLIC_SIGNUP, ENABLE_SIGNUP
 from api.db import db_client
 from api.db.models import UserModel
 from api.enums import PostHogEvent
@@ -17,13 +17,18 @@ router = APIRouter(
 )
 
 
+def is_signup_enabled() -> bool:
+    """Return True only when local signup is enabled and not explicitly disabled."""
+    return bool(ENABLE_SIGNUP) and not bool(DISABLE_PUBLIC_SIGNUP)
+
+
 @router.post(
     "/signup",
     response_model=AuthResponse,
     dependencies=[Depends(require_local_auth)],
 )
 async def signup(request: SignupRequest):
-    if not ENABLE_SIGNUP:
+    if not is_signup_enabled():
         raise HTTPException(status_code=403, detail="Signup is disabled")
 
     # Check if email is already taken

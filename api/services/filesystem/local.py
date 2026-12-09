@@ -5,6 +5,8 @@ from typing import Optional
 
 import aiofiles
 
+from api.utils.storage_key import validate_storage_key
+
 from .base import AsyncReadable, BaseFileSystem
 
 
@@ -21,8 +23,16 @@ class LocalFileSystem(BaseFileSystem):
         os.makedirs(base_path, exist_ok=True)
 
     def _get_full_path(self, file_path: str) -> str:
-        """Get the full path by joining with base path."""
-        return os.path.join(self.base_path, file_path)
+        """Get the full path by joining with base path, rejecting escapes."""
+        canonical = validate_storage_key(file_path)
+        base_real = os.path.realpath(self.base_path)
+        full_real = os.path.realpath(os.path.join(base_real, canonical))
+        if (
+            os.path.commonpath([base_real, full_real]) != base_real
+            or full_real == base_real
+        ):
+            raise ValueError("Path escapes storage root")
+        return full_real
 
     async def acreate_file(self, file_path: str, content: AsyncReadable) -> bool:
         try:

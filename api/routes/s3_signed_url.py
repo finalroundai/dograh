@@ -11,6 +11,11 @@ from api.db import db_client
 from api.enums import StorageBackend
 from api.services.auth.depends import get_user
 from api.services.storage import get_storage_for_backend, storage_fs
+from api.utils.storage_key import (
+    ORG_SCOPED_STORAGE_PREFIXES,
+    extract_org_id_from_storage_key,
+    validate_storage_key,
+)
 
 
 class S3SignedUrlResponse(TypedDict):
@@ -40,33 +45,24 @@ class PresignedUploadUrlResponse(BaseModel):
 router = APIRouter(prefix="/s3", tags=["s3"])
 
 
-ORG_SCOPED_STORAGE_PREFIXES = ("campaigns", "knowledge_base")
-
-
 def _extract_org_id_from_key(key: str) -> Optional[int]:
-    """Try to extract an organization ID from a storage key.
+    """Try to extract an organization ID from a validated storage key.
 
-    Matches known org-scoped keys of the form ``{prefix}/{org_id}/...`` where
-    *org_id* is a positive integer. Workflow recordings require an additional
-    path segment so they cannot be confused with legacy workflow-run artifacts
-    such as ``recordings/{run_id}/user.wav``. Returns ``None`` when the pattern
-    does not match.
+    Matches canonical org-scoped keys of the form ``{prefix}/{org_id}/...``
+    where *org_id* is a positive integer. Workflow recordings require an
+    additional path segment so they cannot be confused with legacy
+    workflow-run artifacts such as ``recordings/{run_id}/user.wav``.
+    Returns ``None`` when the key fails canonical validation or does not match.
     """
-    parts = key.split("/")
-    if (
-        len(parts) >= 3
-        and parts[0] in ORG_SCOPED_STORAGE_PREFIXES
-        and parts[1].isdigit()
-    ):
-        return int(parts[1])
-    recording_match = re.fullmatch(r"recordings/(\d+)/[a-zA-Z0-9_-]+/.+", key)
-    if recording_match:
-        return int(recording_match.group(1))
-    return None
+    return extract_org_id_from_storage_key(
+        key,
+        allowed_prefixes=ORG_SCOPED_STORAGE_PREFIXES,
+        include_recordings=True,
+    )
 
 
 def _extract_legacy_workflow_run_id(key: str) -> Optional[int]:
-    """Extract a workflow_run_id from legacy key formats.
+    """Extract a workflow_run_id from validated legacy key formats.
 
     Supports:
       - ``transcripts/{run_id}.txt``
@@ -74,8 +70,14 @@ def _extract_legacy_workflow_run_id(key: str) -> Optional[int]:
       - ``recordings/{run_id}/user.wav``
       - ``recordings/{run_id}/bot.wav``
 
-    Returns ``None`` when the key does not match a legacy pattern.
+    Returns ``None`` when the key fails canonical validation or does not match
+    a legacy pattern.
     """
+    try:
+        validate_storage_key(key)
+    except ValueError:
+        return None
+
     if key.startswith("transcripts/") and key.endswith(".txt"):
         run_id_str = key[len("transcripts/") : -4]
     else:
@@ -86,7 +88,11 @@ def _extract_legacy_workflow_run_id(key: str) -> Optional[int]:
             return None
         run_id_str = recording_match.group(1)
 
-    return int(run_id_str) if run_id_str.isdigit() else None
+    return (
+        int(run_id_str)
+        if run_id_str.isascii() and run_id_str.isdigit() and int(run_id_str) > 0
+        else None
+    )
 
 
 # Keep for backward compat with file-metadata endpoint
@@ -105,6 +111,11 @@ async def _validate_and_extract_workflow_run_id(
     Raises:
         HTTPException: If key format is invalid
     """
+    try:
+        validate_storage_key(key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if key.startswith("transcripts/") and key.endswith(".txt"):
         run_id_str = key[len("transcripts/") : -4]  # strip prefix & suffix
     elif key.startswith("recordings/"):
@@ -114,12 +125,16 @@ async def _validate_and_extract_workflow_run_id(
                 status_code=400, detail="Invalid workflow_run_id in key"
             )
         return run_id
-    elif allow_special_paths and key.startswith("voicemail_detections/"):
-        return None  # Skip validation for these paths
+    elif (
+        allow_special_paths
+        and key.startswith("voicemail_detections/")
+        and len(key.split("/")) >= 2
+    ):
+        return None  # Caller enforces superuser check for non-run paths
     else:
         raise HTTPException(status_code=400, detail="Invalid key format")
 
-    if not run_id_str.isdigit():
+    if not (run_id_str.isascii() and run_id_str.isdigit() and int(run_id_str) > 0):
         raise HTTPException(status_code=400, detail="Invalid workflow_run_id in key")
 
     return int(run_id_str)
@@ -191,8 +206,13 @@ async def get_signed_url(
     """
 
     # ------------------------------------------------------------------
-    # 1. Authorize
+    # 1. Validate canonical storage key and authorize
     # ------------------------------------------------------------------
+    try:
+        key = validate_storage_key(key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     workflow_run = None
 
     org_id = _extract_org_id_from_key(key)
@@ -257,9 +277,12 @@ async def get_file_metadata(
     # Validate key and extract workflow_run_id (allow special paths for metadata)
     run_id = await _validate_and_extract_workflow_run_id(key, allow_special_paths=True)
 
-    # Authorize and get workflow run (for special paths, run_id might be None)
+    if run_id is None and not user.is_superuser:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    # Authorize and get workflow run (for special paths, run_id is None)
     workflow_run = await _authorize_and_get_workflow_run(
-        run_id, user, require_workflow_run=False
+        run_id, user, require_workflow_run=run_id is not None
     )
 
     # ------------------------------------------------------------------
@@ -316,12 +339,18 @@ async def get_presigned_upload_url(
     """
 
     # Sanitize filename - remove special chars, keep only alphanumeric, dash, underscore, and dot
-    sanitized_name = re.sub(r"[^a-zA-Z0-9._-]", "_", request.file_name)
+    sanitized_name = re.sub(r"[^a-zA-Z0-9._-]", "_", request.file_name).lstrip(".")
+    if not sanitized_name or ".." in sanitized_name:
+        raise HTTPException(status_code=400, detail="Invalid file_name")
 
     # Generate unique file key: campaigns/{org_id}/{uuid}_{filename}.csv
     file_key = (
         f"campaigns/{user.selected_organization_id}/{uuid.uuid4()}_{sanitized_name}"
     )
+    try:
+        file_key = validate_storage_key(file_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         # Generate presigned PUT URL using current storage backend

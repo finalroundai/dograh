@@ -42,6 +42,11 @@ from api.services.telephony.outbound_readiness import (
     requires_e164_destinations,
     resolve_outbound_configuration_id,
 )
+from api.utils.storage_key import (
+    assert_org_scoped_storage_key,
+    extract_org_id_from_storage_key,
+    validate_storage_key,
+)
 
 router = APIRouter(prefix="/campaign")
 
@@ -507,6 +512,27 @@ async def create_campaign(
         user.selected_organization_id,
         db=db_client,
     )
+
+    # Validate CSV source key hygiene and cross-org scoping before calling sync service
+    if request.source_type == "csv":
+        try:
+            validate_storage_key(request.source_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        key_org_id = extract_org_id_from_storage_key(
+            request.source_id,
+            allowed_prefixes=("campaigns",),
+            include_recordings=False,
+        )
+        if (
+            key_org_id is not None
+            and not bool(getattr(user, "is_superuser", False))
+            and key_org_id != user.selected_organization_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: Source file does not belong to your organization",
+            )
 
     # Validate source data (phone_number column and format)
     sync_service = get_sync_service(request.source_type)
@@ -1138,18 +1164,27 @@ async def get_campaign_source_download_url(
             detail=f"Download URL only available for CSV sources. This campaign uses {campaign.source_type}",
         )
 
-    # Verify the file key belongs to the user's organization
+    # Verify the file key is canonical and belongs to the user's organization
     # File key format: campaigns/{org_id}/{uuid}_{filename}.csv
-    if not campaign.source_id.startswith(f"campaigns/{user.selected_organization_id}/"):
+    try:
+        source_key = assert_org_scoped_storage_key(
+            campaign.source_id,
+            allowed_prefixes=("campaigns",),
+            organization_id=user.selected_organization_id,
+            is_superuser=bool(getattr(user, "is_superuser", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
         raise HTTPException(
             status_code=403,
             detail="Access denied: Source file does not belong to your organization",
-        )
+        ) from exc
 
     # Generate presigned download URL
     try:
         download_url = await storage_fs.aget_signed_url(
-            campaign.source_id,
+            source_key,
             expiration=3600,  # 1 hour
         )
 

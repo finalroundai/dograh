@@ -67,6 +67,15 @@ CORS_ALLOWED_ORIGINS = [
 ]
 AUTH_PROVIDER = os.getenv("AUTH_PROVIDER", "local")
 ENABLE_SIGNUP = os.getenv("ENABLE_SIGNUP", "true").lower() == "true"
+DISABLE_PUBLIC_SIGNUP = os.getenv("DISABLE_PUBLIC_SIGNUP", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+BLOCK_PRIVATE_OUTBOUND_URLS = os.getenv(
+    "BLOCK_PRIVATE_OUTBOUND_URLS",
+    os.getenv("DOGRAH_BLOCK_INTERNAL_SSRF", "false"),
+).lower() in ("1", "true", "yes")
 # Stack Auth public client config. These are safe to expose to the browser (the
 # publishable client key is public by design, and the project id is non-sensitive),
 # and are served to the UI at runtime via /api/v1/health so the frontend no longer

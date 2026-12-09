@@ -14,7 +14,11 @@ from api.db import db_client
 from api.services.workflow.tools.custom_tool import _resolve_preset_parameters
 from api.utils.credential_auth import build_auth_header
 from api.utils.template_renderer import render_template
-from api.utils.url_security import validate_user_configured_service_url
+from api.utils.url_security import (
+    create_ssrf_protected_transport,
+    is_ssrf_protection_enabled,
+    validate_user_configured_service_url,
+)
 
 
 @dataclass
@@ -313,7 +317,13 @@ async def _execute_http_resolver(
 
     try:
         started_at = time.monotonic()
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        client_kwargs: dict[str, Any] = {
+            "timeout": timeout_seconds,
+            "follow_redirects": False,
+        }
+        if is_ssrf_protection_enabled():
+            client_kwargs["transport"] = create_ssrf_protected_transport()
+        async with httpx.AsyncClient(**client_kwargs) as client:
             response = await client.request(
                 method=method,
                 url=url,

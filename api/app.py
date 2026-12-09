@@ -48,6 +48,7 @@ from api.services.worker_sync.manager import (
 )
 from api.services.worker_sync.protocol import WorkerSyncEventType
 from api.tasks.arq import get_arq_redis
+from api.utils.path_security import PathSecurityMiddleware
 
 API_PREFIX = "/api/v1"
 
@@ -174,6 +175,7 @@ def _add_public_embed_cors_middleware() -> None:
 
 
 _add_public_embed_cors_middleware()
+app.add_middleware(PathSecurityMiddleware)
 
 api_router = APIRouter()
 
